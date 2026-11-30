@@ -72,6 +72,5 @@ const globalForProgress = globalThis as unknown as {
 
 export const progressManager = globalForProgress.progressManager ?? new ProgressManager();
 
-if (process.env.NODE_ENV !== 'production') {
-  globalForProgress.progressManager = progressManager;
-}
+// Persist across all Next.js route bundles in both dev and production Node runtimes
+globalForProgress.progressManager = progressManager;

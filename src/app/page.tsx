@@ -116,12 +116,13 @@ export default function Home() {
 
     setIsLoadingInfo(true);
     setErrorMessage(null);
+    setDownloadProgress(null);
 
     try {
       let data: any = null;
       let lastError: Error | null = null;
 
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
         const res = await fetch('/api/info', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -135,12 +136,19 @@ export default function Home() {
           data = null;
         }
 
-        const temporaryFailure = res.status >= 500 || data?.data?.isPlayable === false;
-        if (res.ok && data?.success && !temporaryFailure) break;
+        const isPlayable = data?.data?.isPlayable !== false;
+        if (res.ok && data?.success && isPlayable) break;
 
-        lastError = new Error(data?.error || 'YouTube did not return a playable stream yet.');
-        if (!temporaryFailure || attempt === 2) throw lastError;
-        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+        if (!res.ok || !data?.success) {
+          lastError = new Error(data?.error || 'Failed to analyze video stream.');
+          if (res.status < 500 || attempt === 1) throw lastError;
+        } else if (attempt === 1) {
+          // oEmbed fallback succeeded even if streaming metadata was withheld;
+          // allow the user to view the card and attempt download anyway.
+          break;
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
       }
 
       if (!data?.success) throw lastError || new Error('Failed to analyze video stream.');
@@ -148,7 +156,7 @@ export default function Home() {
       setMetadata(data.data);
 
       if (data.data.isPlayable === false) {
-        setErrorMessage('YouTube returned the title but not a playable stream yet. Please retry once; no cookie is required for public videos.');
+        setErrorMessage('Preview metadata loaded via fallback. Click Save below to attempt direct stream extraction.');
       }
 
       if (activeTab === 'audio') {
@@ -209,7 +217,57 @@ export default function Home() {
       `https://www.youtube.com/watch?v=${metadata.id}`
     )}&preset=${encodeURIComponent(selectedPreset.id)}&jobId=${encodeURIComponent(jobId)}`;
 
+    let eventSource: EventSource | null = null;
+    let fallbackTicker: ReturnType<typeof setInterval> | null = null;
+    let hasReceivedSseProgress = false;
+    let highestPercent = 5;
+
     try {
+      // Connect to SSE for real-time server telemetry (FFmpeg timemark, muxing phase, etc.)
+      if (typeof EventSource !== 'undefined') {
+        eventSource = new EventSource(`/api/progress?jobId=${encodeURIComponent(jobId)}`);
+        eventSource.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+            if (!payload || payload.status === 'connected') return;
+            hasReceivedSseProgress = true;
+            highestPercent = Math.max(highestPercent, payload.percent || 0);
+            setDownloadProgress((prev) => ({
+              ...payload,
+              percent: Math.max(prev?.percent || 0, payload.percent || 0),
+            }));
+          } catch {
+            // ignore malformed SSE packet
+          }
+        };
+      }
+
+      // Smooth fallback progress ticker during pre-header server processing (e.g. Vercel multi-lambda)
+      const fallbackPhases = [
+        { pct: 12, phase: 'Resolving Media Stream', msg: 'Querying YouTube adaptive formats...' },
+        { pct: 22, phase: 'Acquiring Bitstream', msg: 'Establishing high-speed upstream connection...' },
+        { pct: 34, phase: 'Processing Pipeline', msg: activeTab === 'video' ? 'Buffering video & audio tracks...' : 'Initializing audio transcoder...' },
+        { pct: 46, phase: activeTab === 'video' ? 'Muxing Container' : 'Encoding Audio', msg: 'Preparing output stream for download...' },
+      ];
+      let phaseIdx = 0;
+      fallbackTicker = setInterval(() => {
+        if (hasReceivedSseProgress) return;
+        const step = fallbackPhases[Math.min(phaseIdx, fallbackPhases.length - 1)];
+        phaseIdx += 1;
+        highestPercent = Math.max(highestPercent, Math.min(52, highestPercent + 4));
+        setDownloadProgress((prev) => {
+          const nextPct = Math.max(prev?.percent || 0, highestPercent);
+          if (nextPct >= 52) return prev;
+          return {
+            jobId,
+            status: 'downloading',
+            percent: nextPct,
+            phase: step.phase,
+            message: step.msg,
+          };
+        });
+      }, 900);
+
       let response: Response | null = null;
       let lastFetchError: unknown = null;
       const retryableStatuses = new Set([500, 502, 503, 504, 524]);
@@ -247,13 +305,17 @@ export default function Home() {
 
       if (!response.body) throw new Error('The server returned an empty download stream.');
 
+      if (fallbackTicker) {
+        clearInterval(fallbackTicker);
+        fallbackTicker = null;
+      }
+
       const reader = response.body.getReader();
       const chunks: BlobPart[] = [];
       const totalBytes = Number(
         response.headers.get('content-length') || response.headers.get('x-estimated-bytes') || 0
       );
       let receivedBytes = 0;
-      let lastPercent = 5;
       let lastUpdate = 0;
 
       while (true) {
@@ -263,23 +325,24 @@ export default function Home() {
           chunks.push(value);
           receivedBytes += value.byteLength;
           const now = Date.now();
-          if (now - lastUpdate > 120 || receivedBytes === totalBytes) {
+          if (now - lastUpdate > 100 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
             lastUpdate = now;
-            const percent = totalBytes
-              ? Math.min(99, Math.round((receivedBytes / totalBytes) * 100))
-              : Math.min(95, Math.max(12, lastPercent + 1));
-            lastPercent = percent;
-            setDownloadProgress({
+            const computedPercent = totalBytes > 0
+              ? Math.min(99, Math.max(10, Math.round((receivedBytes / totalBytes) * 100)))
+              : Math.min(96, Math.max(highestPercent, 20 + Math.round(Math.min(76, (receivedBytes / (1024 * 1024)) * 8))));
+            highestPercent = Math.max(highestPercent, computedPercent);
+            setDownloadProgress((prev) => ({
               jobId,
               status: 'downloading',
-              percent,
+              percent: Math.max(prev?.percent || 0, highestPercent),
               phase: activeTab === 'video' ? 'Downloading & Packaging Video' : 'Downloading & Encoding Audio',
               bytesDownloaded: receivedBytes,
               totalBytes: totalBytes || undefined,
+              timemark: prev?.timemark,
               message: totalBytes
                 ? `${(receivedBytes / 1024 / 1024).toFixed(1)} MB of ${(totalBytes / 1024 / 1024).toFixed(1)} MB`
                 : `${(receivedBytes / 1024 / 1024).toFixed(1)} MB received`,
-            });
+            }));
           }
         }
       }
@@ -299,13 +362,15 @@ export default function Home() {
       link.click();
       link.remove();
       URL.revokeObjectURL(objectUrl);
-      setDownloadProgress({ jobId, status: 'completed', percent: 100, phase: 'Completed', message: 'Download ready!' });
+      setDownloadProgress({ jobId, status: 'completed', percent: 100, phase: 'Completed', message: 'Download complete!' });
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
         setDownloadProgress({ jobId, status: 'error', percent: 0, phase: 'Download Failed', message: err?.message || 'The media server could not complete this download.' });
         setErrorMessage(err?.message || 'The media server could not complete this download.');
       }
     } finally {
+      if (fallbackTicker) clearInterval(fallbackTicker);
+      if (eventSource) eventSource.close();
       setIsDownloading(false);
       if (downloadAbortRef.current === abortController) downloadAbortRef.current = null;
     }
@@ -664,12 +729,26 @@ export default function Home() {
                 })}
               </div>
 
-              {/* Progress Container (Active during download) */}
-              {isDownloading && (
-                <div className="p-4 rounded-xl bg-black/50 border border-amber-400/30 space-y-3 animate-in fade-in duration-200">
+              {/* Progress Container (Active during download & on completion) */}
+              {(isDownloading || downloadProgress?.status === 'completed') && (
+                <div
+                  className={`p-4 rounded-xl bg-black/50 border space-y-3 animate-in fade-in duration-200 ${
+                    downloadProgress?.status === 'completed'
+                      ? 'border-emerald-500/40'
+                      : 'border-amber-400/30'
+                  }`}
+                >
                   <div className="flex items-center justify-between text-xs font-semibold">
-                    <span className="text-amber-400 flex items-center space-x-1.5">
-                      <div className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />
+                    <span
+                      className={`flex items-center space-x-1.5 ${
+                        downloadProgress?.status === 'completed' ? 'text-emerald-400' : 'text-amber-400'
+                      }`}
+                    >
+                      {downloadProgress?.status === 'completed' ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                      ) : (
+                        <div className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />
+                      )}
                       <span>{downloadProgress?.phase || 'Processing Stream'}</span>
                     </span>
                     <span className="text-white font-mono">{downloadProgress?.percent || 0}%</span>
@@ -677,7 +756,11 @@ export default function Home() {
 
                   <div className="w-full bg-white/10 h-2 rounded-full overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-amber-400 to-yellow-300 transition-all duration-200 rounded-full"
+                      className={`h-full transition-all duration-200 rounded-full ${
+                        downloadProgress?.status === 'completed'
+                          ? 'bg-gradient-to-r from-emerald-400 to-teal-300'
+                          : 'bg-gradient-to-r from-amber-400 to-yellow-300'
+                      }`}
                       style={{ width: `${Math.max(5, downloadProgress?.percent || 0)}%` }}
                     />
                   </div>

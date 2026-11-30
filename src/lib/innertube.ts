@@ -115,23 +115,30 @@ export function getYouTubeProxyFetch(): typeof fetch | undefined {
  *   3. Cookie (optional env var)             — signed-in session, most privileged
  *   4. Proxy (optional env var)              — residential IP routing
  */
-export async function createResilientYtdl(options: { withCookie?: boolean; withoutCookie?: boolean } = {}) {
+export async function createResilientYtdl(
+  options: { withCookie?: boolean; withoutCookie?: boolean; skipPoToken?: boolean } = {}
+) {
   const { Ytdl, Client } = await import('@distube/ytdl-core');
   // Cookie-free is the default. A cookie is only sent when a caller explicitly
   // opts into the restricted-video fallback path.
   const cookie = options.withCookie && !options.withoutCookie ? getYouTubeCookie() : undefined;
   const proxyFetch = getYouTubeProxyFetch();
-  const poProvider = await getPoTokenProvider(proxyFetch);
+  const poProvider = options.skipPoToken ? null : await getPoTokenProvider(proxyFetch);
 
   return new Ytdl({
-    // VisionOS is the most reliable cookie-free client. Keep the embedded/TV
-    // clients as fallbacks for videos that do not expose a VisionOS format.
-    clients: [Client.VisionOS, Client.Mweb, Client.WebEmbedded, Client.Tv],
+    // Tv and VisionOS do not require the web player JS solver; WebEmbedded and
+    // Mweb serve as fallbacks when a video restricts TV playback.
+    clients: [Client.Tv, Client.VisionOS, Client.WebEmbedded, Client.Mweb],
     ...(poProvider ? { getPoToken: poProvider } : {}),
     ...(cookie ? { cookie } : {}),
     ...(proxyFetch ? { fetch: proxyFetch } : {}),
     timeoutMs: 45_000,
   });
+}
+
+export function resetInnertube(): void {
+  innertubeInstance = null;
+  innertubePromise = null;
 }
 
 /**
@@ -289,16 +296,32 @@ export async function getVideoMetadata(videoId: string): Promise<VideoMetadata> 
 
   // Layer 1: try several cookie-free InnerTube clients. One client can be
   // challenged while another still returns complete streaming metadata.
+  // If the cached session was flagged by YouTube, rotate to a fresh session once.
   try {
-    const yt = await getInnertube();
-    let info;
+    let info: any = null;
     let primaryErr: unknown = null;
-    for (const client of ['TV_EMBEDDED', 'WEB_EMBEDDED', 'IOS'] as const) {
-      try {
-        info = await yt.getInfo(videoId, { client });
-        break;
-      } catch (error) {
-        primaryErr = error;
+
+    for (let sessionAttempt = 0; sessionAttempt < 2 && !info; sessionAttempt += 1) {
+      if (sessionAttempt > 0) {
+        resetInnertube();
+      }
+      const yt = await getInnertube();
+      for (const client of ['IOS', 'ANDROID', 'MWEB', 'WEB', 'WEB_EMBEDDED'] as const) {
+        try {
+          const candidate = await yt.getInfo(videoId, { client });
+          const status = candidate?.playability_status?.status;
+          const formatsCount = candidate?.streaming_data?.adaptive_formats?.length || 0;
+          const hasTitle = Boolean(candidate?.basic_info?.title);
+          if (status === 'OK' && formatsCount > 0 && hasTitle) {
+            info = candidate;
+            break;
+          }
+          primaryErr = new Error(
+            candidate?.playability_status?.reason || `Client ${client} returned unplayable status (${status || 'unknown'})`
+          );
+        } catch (error) {
+          primaryErr = error;
+        }
       }
     }
     if (!info) throw primaryErr || new Error('All cookie-free InnerTube clients failed.');
@@ -306,7 +329,7 @@ export async function getVideoMetadata(videoId: string): Promise<VideoMetadata> 
     const basic = info.basic_info;
     const adaptive = info.streaming_data?.adaptive_formats || [];
 
-    const videoFormats = adaptive.filter((f) => f.has_video && f.quality_label);
+    const videoFormats = adaptive.filter((f: any) => f.has_video && f.quality_label);
     const resolutionsSet = new Set<string>();
 
     for (const f of videoFormats) {
@@ -321,7 +344,7 @@ export async function getVideoMetadata(videoId: string): Promise<VideoMetadata> 
       return rankB - rankA;
     });
 
-    const audioFormats = adaptive.filter((f) => f.has_audio);
+    const audioFormats = adaptive.filter((f: any) => f.has_audio);
     let maxAudioBitrate = 0;
     for (const f of audioFormats) {
       if (f.bitrate && f.bitrate > maxAudioBitrate) {

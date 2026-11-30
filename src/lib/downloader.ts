@@ -105,6 +105,10 @@ async function getResilientAudioStream(videoId: string, abortSignal?: AbortSigna
       const ytdl = await createResilientYtdl();
       return openReadyStream(() => ytdl.download(`https://www.youtube.com/watch?v=${videoId}`, downloadOptions), abortSignal);
     },
+    async () => {
+      const ytdl = await createResilientYtdl({ skipPoToken: true });
+      return openReadyStream(() => ytdl.download(`https://www.youtube.com/watch?v=${videoId}`, downloadOptions), abortSignal);
+    },
   ];
   if (getYouTubeCookie()) {
     factories.push(async () => {
