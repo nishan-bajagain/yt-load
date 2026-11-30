@@ -5,7 +5,7 @@ import os from 'os';
 import { v4 as uuidv4 } from 'uuid';
 import ffmpeg from 'fluent-ffmpeg';
 import ffmpegStatic from 'ffmpeg-static';
-import { createResilientYtdl, getVideoMetadata, getYouTubeCookie } from './innertube';
+import { createResilientYtdl, getInnertube, getVideoMetadata, getYouTubeCookie, getYouTubeProxyFetch, resetInnertube } from './innertube';
 import { Preset } from './presets';
 import { progressManager } from './progress';
 import { sanitizeFilename } from './security';
@@ -95,8 +95,121 @@ async function openReadyStream(factory: () => Readable, abortSignal?: AbortSigna
   }
 }
 
+const INNERTUBE_CHUNK_BYTES = 1024 * 1024; // 1MB chunks avoid GoogleVideo's >3MB 403 block
+
 /**
- * Robust audio stream resolver with high-fidelity bitstream pipeline.
+ * Independent cookie-free streaming engine using youtubei.js + 1MB HTTP Range chunks.
+ * Validates the first 206/200 response before returning the stream so FFmpeg never
+ * receives a silent 403 error.
+ */
+async function getInnertubeChunkedStream(
+  videoId: string,
+  mediaType: 'audio' | 'video',
+  targetResolution?: string,
+  abortSignal?: AbortSignal
+): Promise<Readable> {
+  let info: any = null;
+  let yt: any = null;
+  let lastErr: unknown = null;
+
+  for (let sessionAttempt = 0; sessionAttempt < 2 && !info; sessionAttempt += 1) {
+    if (sessionAttempt > 0) resetInnertube();
+    yt = await getInnertube();
+    for (const client of ['IOS', 'ANDROID', 'MWEB', 'WEB'] as const) {
+      try {
+        const candidate = await yt.getInfo(videoId, { client });
+        if (candidate?.playability_status?.status === 'OK' && candidate?.streaming_data?.adaptive_formats?.length) {
+          info = candidate;
+          break;
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+  }
+
+  if (!info || !yt) {
+    throw lastErr || new Error('InnerTube could not resolve a playable stream.');
+  }
+
+  let format: any = null;
+  if (mediaType === 'audio') {
+    format = info.chooseFormat({ type: 'audio', quality: 'best' });
+  } else {
+    try {
+      format = info.chooseFormat({ type: 'video', quality: targetResolution || '1080p' });
+    } catch {
+      format = info.chooseFormat({ type: 'video', quality: 'best' });
+    }
+  }
+
+  const streamUrl: string | undefined = format?.url || (await format?.decipher?.(yt.session.player));
+  if (!streamUrl) {
+    throw new Error(`No decipherable ${mediaType} URL found via InnerTube.`);
+  }
+
+  const fetchFn = getYouTubeProxyFetch() || fetch;
+  const totalBytes = Number(format.content_length || 0);
+
+  // Verify the first chunk succeeds before returning the Readable stream
+  const firstEnd = totalBytes > 0 ? Math.min(INNERTUBE_CHUNK_BYTES - 1, totalBytes - 1) : INNERTUBE_CHUNK_BYTES - 1;
+  const firstRes = await fetchFn(streamUrl, {
+    headers: { Range: `bytes=0-${firstEnd}` },
+    signal: abortSignal,
+  });
+
+  if (!firstRes.ok && firstRes.status !== 206) {
+    throw new Error(`InnerTube CDN returned HTTP ${firstRes.status}`);
+  }
+
+  const firstBuf = Buffer.from(await firstRes.arrayBuffer());
+  const pass = new PassThrough();
+  pass.write(firstBuf);
+
+  // If the entire stream fit in the first chunk or server returned full 200 without range support
+  if (firstRes.status === 200 || (totalBytes > 0 && firstBuf.length >= totalBytes) || firstBuf.length < INNERTUBE_CHUNK_BYTES) {
+    pass.end();
+    return pass;
+  }
+
+  // Pump remaining 1MB chunks asynchronously
+  (async () => {
+    let offset = firstBuf.length;
+    try {
+      while (!abortSignal?.aborted) {
+        if (totalBytes > 0 && offset >= totalBytes) break;
+        const end = totalBytes > 0 ? Math.min(offset + INNERTUBE_CHUNK_BYTES - 1, totalBytes - 1) : offset + INNERTUBE_CHUNK_BYTES - 1;
+        const res = await fetchFn(streamUrl, {
+          headers: { Range: `bytes=${offset}-${end}` },
+          signal: abortSignal,
+        });
+        if (res.status === 416) break; // End of stream
+        if (!res.ok && res.status !== 206) {
+          throw new Error(`Chunked fetch failed with HTTP ${res.status}`);
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length === 0) break;
+        if (!pass.write(buf)) {
+          await new Promise<void>((resolve) => pass.once('drain', resolve));
+        }
+        offset += buf.length;
+        if (buf.length < INNERTUBE_CHUNK_BYTES && totalBytes === 0) break;
+      }
+      pass.end();
+    } catch (err) {
+      pass.destroy(err as Error);
+    }
+  })();
+
+  return pass;
+}
+
+/**
+ * Robust audio stream resolver with multi-engine fallback:
+ * 1. Ytdl (Tv/VisionOS + BotGuard PoToken)
+ * 2. InnerTube (IOS/ANDROID 1MB chunked range stream)
+ * 3. Ytdl without PoToken worker (for constrained serverless runtimes)
+ * 4. Optional cookie-authenticated Ytdl
  */
 async function getResilientAudioStream(videoId: string, abortSignal?: AbortSignal): Promise<Readable> {
   const downloadOptions = { quality: 'highestaudio' as const, signal: abortSignal };
@@ -105,6 +218,7 @@ async function getResilientAudioStream(videoId: string, abortSignal?: AbortSigna
       const ytdl = await createResilientYtdl();
       return openReadyStream(() => ytdl.download(`https://www.youtube.com/watch?v=${videoId}`, downloadOptions), abortSignal);
     },
+    async () => getInnertubeChunkedStream(videoId, 'audio', undefined, abortSignal),
     async () => {
       const ytdl = await createResilientYtdl({ skipPoToken: true });
       return openReadyStream(() => ytdl.download(`https://www.youtube.com/watch?v=${videoId}`, downloadOptions), abortSignal);
@@ -135,16 +249,24 @@ function estimateAudioBytes(preset: Preset, durationSeconds: number): number | u
 }
 
 /**
- * Robust video stream resolver with high-definition resolution targeting.
+ * Robust video stream resolver with multi-engine fallback:
+ * 1. Ytdl (Tv/VisionOS + BotGuard PoToken)
+ * 2. InnerTube (IOS/ANDROID 1MB chunked range stream)
+ * 3. Ytdl without PoToken worker
+ * 4. Optional cookie-authenticated Ytdl
  */
 async function getResilientVideoStream(videoId: string, targetResolution: string, abortSignal?: AbortSignal): Promise<Readable> {
   const downloadOptions = { signal: abortSignal };
-  const clients = [false, ...(getYouTubeCookie() ? [true] : [])];
+  const ytdlAttempts: Array<{ withCookie?: boolean; skipPoToken?: boolean }> = [
+    {},
+    { skipPoToken: true },
+    ...(getYouTubeCookie() ? [{ withCookie: true }] : []),
+  ];
   let lastError: unknown = new Error('No video stream strategy was available.');
 
-  for (const withCookie of clients) {
+  for (const opts of ytdlAttempts) {
     try {
-      const ytdl = await createResilientYtdl(withCookie ? { withCookie: true } : {});
+      const ytdl = await createResilientYtdl(opts);
       try {
         return await openReadyStream(
           () => ytdl.download(`https://www.youtube.com/watch?v=${videoId}`, {
@@ -168,6 +290,14 @@ async function getResilientVideoStream(videoId: string, targetResolution: string
       lastError = error;
     }
   }
+
+  // Fallback to independent InnerTube 1MB chunked range streamer
+  try {
+    return await getInnertubeChunkedStream(videoId, 'video', targetResolution, abortSignal);
+  } catch (innertubeError) {
+    lastError = innertubeError;
+  }
+
   throw lastError;
 }
 

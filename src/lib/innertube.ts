@@ -392,13 +392,17 @@ export async function getVideoMetadata(videoId: string): Promise<VideoMetadata> 
   } catch (primaryErr) {
     console.warn('[getVideoMetadata] Primary engine failed, switching to resilient Ytdl:', primaryErr);
 
-    // Layer 2: Resilient Ytdl. If a configured cookie is stale, retry the
-    // same public-video lookup without it before falling back to oEmbed.
+    // Layer 2: Resilient Ytdl. Try cookie-free with PoToken, then without PoToken
+    // (for restricted worker environments), then with optional cookie if configured.
     let ytdlErr: unknown = null;
-    const ytdlModes = getYouTubeCookie() ? [false, true] : [false];
-    for (const withoutCookie of ytdlModes) {
+    const ytdlAttempts: Array<{ withCookie: boolean; withoutCookie: boolean; skipPoToken?: boolean }> = [
+      { withCookie: false, withoutCookie: true },
+      { withCookie: false, withoutCookie: true, skipPoToken: true },
+      ...(getYouTubeCookie() ? [{ withCookie: true, withoutCookie: false }] : []),
+    ];
+    for (const attemptOpts of ytdlAttempts) {
       try {
-      const ytdl = await createResilientYtdl({ withCookie: !withoutCookie, withoutCookie });
+      const ytdl = await createResilientYtdl(attemptOpts);
       const info = await ytdl.getInfo(`https://www.youtube.com/watch?v=${videoId}`);
 
       const details = info.videoDetails;
