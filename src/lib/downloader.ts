@@ -95,10 +95,10 @@ async function openReadyStream(factory: () => Readable, abortSignal?: AbortSigna
   }
 }
 
-const INNERTUBE_CHUNK_BYTES = 1024 * 1024; // 1MB chunks avoid GoogleVideo's >3MB 403 block
+const INNERTUBE_CHUNK_BYTES = 2 * 1024 * 1024; // 2MB chunks: 2x fewer round-trips while safely under GoogleVideo's >3MB 403 block
 
 /**
- * Independent cookie-free streaming engine using youtubei.js + 1MB HTTP Range chunks.
+ * Independent streaming engine using youtubei.js + pipelined 2MB HTTP Range chunks.
  * Validates the first 206/200 response before returning the stream so FFmpeg never
  * receives a silent 403 error.
  */
@@ -108,22 +108,42 @@ async function getInnertubeChunkedStream(
   targetResolution?: string,
   abortSignal?: AbortSignal
 ): Promise<Readable> {
+  const hasCookie = Boolean(getYouTubeCookie());
   let info: any = null;
   let yt: any = null;
   let lastErr: unknown = null;
 
-  for (let sessionAttempt = 0; sessionAttempt < 2 && !info; sessionAttempt += 1) {
-    if (sessionAttempt > 0) resetInnertube();
-    yt = await getInnertube();
-    for (const client of ['IOS', 'ANDROID', 'MWEB', 'WEB'] as const) {
+  const tryClients = async (withCookie: boolean, forceFresh = false) => {
+    if (forceFresh) resetInnertube();
+    const instance = await getInnertube({ withCookie });
+    const clients = withCookie ? (['WEB', 'IOS'] as const) : (['IOS', 'ANDROID', 'MWEB', 'WEB'] as const);
+    for (const client of clients) {
       try {
-        const candidate = await yt.getInfo(videoId, { client });
+        const candidate: any = await instance.getInfo(videoId, { client });
         if (candidate?.playability_status?.status === 'OK' && candidate?.streaming_data?.adaptive_formats?.length) {
-          info = candidate;
-          break;
+          return { instance, candidate };
         }
       } catch (err) {
         lastErr = err;
+      }
+    }
+    return null;
+  };
+
+  if (hasCookie) {
+    const res = await tryClients(true);
+    if (res) {
+      yt = res.instance;
+      info = res.candidate;
+    }
+  }
+
+  if (!info) {
+    for (let attempt = 0; attempt < 2 && !info; attempt += 1) {
+      const res = await tryClients(false, attempt > 0);
+      if (res) {
+        yt = res.instance;
+        info = res.candidate;
       }
     }
   }
@@ -151,49 +171,59 @@ async function getInnertubeChunkedStream(
   const fetchFn = getYouTubeProxyFetch() || fetch;
   const totalBytes = Number(format.content_length || 0);
 
-  // Verify the first chunk succeeds before returning the Readable stream
+  const fetchRange = async (start: number, end: number) => {
+    const res = await fetchFn(streamUrl, {
+      headers: { Range: `bytes=${start}-${end}` },
+      signal: abortSignal,
+    });
+    if (res.status === 416) return { done: true, buf: Buffer.alloc(0), status: 416 };
+    if (!res.ok && res.status !== 206) {
+      throw new Error(`InnerTube CDN returned HTTP ${res.status}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    return { done: false, buf, status: res.status };
+  };
+
   const firstEnd = totalBytes > 0 ? Math.min(INNERTUBE_CHUNK_BYTES - 1, totalBytes - 1) : INNERTUBE_CHUNK_BYTES - 1;
-  const firstRes = await fetchFn(streamUrl, {
-    headers: { Range: `bytes=0-${firstEnd}` },
-    signal: abortSignal,
-  });
-
-  if (!firstRes.ok && firstRes.status !== 206) {
-    throw new Error(`InnerTube CDN returned HTTP ${firstRes.status}`);
-  }
-
-  const firstBuf = Buffer.from(await firstRes.arrayBuffer());
+  const first = await fetchRange(0, firstEnd);
   const pass = new PassThrough();
-  pass.write(firstBuf);
+  if (first.buf.length > 0) pass.write(first.buf);
 
-  // If the entire stream fit in the first chunk or server returned full 200 without range support
-  if (firstRes.status === 200 || (totalBytes > 0 && firstBuf.length >= totalBytes) || firstBuf.length < INNERTUBE_CHUNK_BYTES) {
+  if (
+    first.status === 200 ||
+    (totalBytes > 0 && first.buf.length >= totalBytes) ||
+    first.buf.length < INNERTUBE_CHUNK_BYTES
+  ) {
     pass.end();
     return pass;
   }
 
-  // Pump remaining 1MB chunks asynchronously
+  // Pipelined 2MB chunk pump: prefetch next chunk while writing current chunk
   (async () => {
-    let offset = firstBuf.length;
+    let offset = first.buf.length;
     try {
+      const nextEnd = (off: number) =>
+        totalBytes > 0 ? Math.min(off + INNERTUBE_CHUNK_BYTES - 1, totalBytes - 1) : off + INNERTUBE_CHUNK_BYTES - 1;
+
+      let pending = fetchRange(offset, nextEnd(offset));
       while (!abortSignal?.aborted) {
-        if (totalBytes > 0 && offset >= totalBytes) break;
-        const end = totalBytes > 0 ? Math.min(offset + INNERTUBE_CHUNK_BYTES - 1, totalBytes - 1) : offset + INNERTUBE_CHUNK_BYTES - 1;
-        const res = await fetchFn(streamUrl, {
-          headers: { Range: `bytes=${offset}-${end}` },
-          signal: abortSignal,
-        });
-        if (res.status === 416) break; // End of stream
-        if (!res.ok && res.status !== 206) {
-          throw new Error(`Chunked fetch failed with HTTP ${res.status}`);
+        const chunk = await pending;
+        if (chunk.done || chunk.buf.length === 0) break;
+
+        offset += chunk.buf.length;
+        const hasMore =
+          !(chunk.buf.length < INNERTUBE_CHUNK_BYTES && totalBytes === 0) &&
+          !(totalBytes > 0 && offset >= totalBytes);
+
+        // Start fetching the next chunk immediately before awaiting stream drain
+        if (hasMore && !abortSignal?.aborted) {
+          pending = fetchRange(offset, nextEnd(offset));
         }
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length === 0) break;
-        if (!pass.write(buf)) {
+
+        if (!pass.write(chunk.buf)) {
           await new Promise<void>((resolve) => pass.once('drain', resolve));
         }
-        offset += buf.length;
-        if (buf.length < INNERTUBE_CHUNK_BYTES && totalBytes === 0) break;
+        if (!hasMore) break;
       }
       pass.end();
     } catch (err) {
@@ -205,31 +235,34 @@ async function getInnertubeChunkedStream(
 }
 
 /**
- * Robust audio stream resolver with multi-engine fallback:
- * 1. Ytdl (Tv/VisionOS + BotGuard PoToken)
- * 2. InnerTube (IOS/ANDROID 1MB chunked range stream)
- * 3. Ytdl without PoToken worker (for constrained serverless runtimes)
- * 4. Optional cookie-authenticated Ytdl
+ * Robust audio stream resolver with cookie-first fast path & multi-engine fallback:
+ * 1. If YOUTUBE_COOKIE is set: authenticated Ytdl (skipPoToken for instant start)
+ * 2. Cookie-free Ytdl (skipPoToken — zero BotGuard worker overhead)
+ * 3. Independent InnerTube 2MB pipelined range streamer
+ * 4. Cookie-free Ytdl with BotGuard PoToken
  */
 async function getResilientAudioStream(videoId: string, abortSignal?: AbortSignal): Promise<Readable> {
   const downloadOptions = { quality: 'highestaudio' as const, signal: abortSignal };
-  const factories: Array<() => Promise<Readable>> = [
-    async () => {
-      const ytdl = await createResilientYtdl();
+  const factories: Array<() => Promise<Readable>> = [];
+
+  if (getYouTubeCookie()) {
+    factories.push(async () => {
+      const ytdl = await createResilientYtdl({ withCookie: true, skipPoToken: true });
       return openReadyStream(() => ytdl.download(`https://www.youtube.com/watch?v=${videoId}`, downloadOptions), abortSignal);
-    },
-    async () => getInnertubeChunkedStream(videoId, 'audio', undefined, abortSignal),
+    });
+  }
+
+  factories.push(
     async () => {
       const ytdl = await createResilientYtdl({ skipPoToken: true });
       return openReadyStream(() => ytdl.download(`https://www.youtube.com/watch?v=${videoId}`, downloadOptions), abortSignal);
     },
-  ];
-  if (getYouTubeCookie()) {
-    factories.push(async () => {
-      const ytdl = await createResilientYtdl({ withCookie: true });
+    async () => getInnertubeChunkedStream(videoId, 'audio', undefined, abortSignal),
+    async () => {
+      const ytdl = await createResilientYtdl();
       return openReadyStream(() => ytdl.download(`https://www.youtube.com/watch?v=${videoId}`, downloadOptions), abortSignal);
-    });
-  }
+    }
+  );
 
   let lastError: unknown = new Error('No media stream strategy was available.');
   for (const factory of factories) {
@@ -249,18 +282,14 @@ function estimateAudioBytes(preset: Preset, durationSeconds: number): number | u
 }
 
 /**
- * Robust video stream resolver with multi-engine fallback:
- * 1. Ytdl (Tv/VisionOS + BotGuard PoToken)
- * 2. InnerTube (IOS/ANDROID 1MB chunked range stream)
- * 3. Ytdl without PoToken worker
- * 4. Optional cookie-authenticated Ytdl
+ * Robust video stream resolver with cookie-first fast path & multi-engine fallback.
  */
 async function getResilientVideoStream(videoId: string, targetResolution: string, abortSignal?: AbortSignal): Promise<Readable> {
   const downloadOptions = { signal: abortSignal };
   const ytdlAttempts: Array<{ withCookie?: boolean; skipPoToken?: boolean }> = [
-    {},
+    ...(getYouTubeCookie() ? [{ withCookie: true, skipPoToken: true }] : []),
     { skipPoToken: true },
-    ...(getYouTubeCookie() ? [{ withCookie: true }] : []),
+    {},
   ];
   let lastError: unknown = new Error('No video stream strategy was available.');
 
@@ -291,7 +320,6 @@ async function getResilientVideoStream(videoId: string, targetResolution: string
     }
   }
 
-  // Fallback to independent InnerTube 1MB chunked range streamer
   try {
     return await getInnertubeChunkedStream(videoId, 'video', targetResolution, abortSignal);
   } catch (innertubeError) {
@@ -338,10 +366,17 @@ export async function processAudioDownload(
   const safeTitle = sanitizeFilename(title, 'audio');
   const filename = `${safeTitle}.${preset.format}`;
 
-  // Resilient stream resolution
+  // Fetch audio stream and cover artwork in parallel
+  const needsCover = preset.id !== 'opus-raw' && preset.format === 'mp3' && Boolean(thumbUrl);
   let nodeInStream: Readable;
+  let coverPath: string | null = null;
   try {
-    nodeInStream = await getResilientAudioStream(videoId, abortSignal);
+    const [streamResult, thumbResult] = await Promise.all([
+      getResilientAudioStream(videoId, abortSignal),
+      needsCover ? downloadThumbnailToTemp(thumbUrl!, sessionId) : Promise.resolve(null),
+    ]);
+    nodeInStream = streamResult;
+    coverPath = thumbResult;
   } catch (e) {
     abortIfNeeded(abortSignal);
     throw e;
@@ -390,12 +425,6 @@ export async function processAudioDownload(
       mimeType: preset.mimeType,
       estimatedBytes: estimateAudioBytes(preset, duration),
     };
-  }
-
-  // Artwork download
-  let coverPath: string | null = null;
-  if (thumbUrl) {
-    coverPath = await downloadThumbnailToTemp(thumbUrl, sessionId);
   }
 
   progressManager.emit({
@@ -566,43 +595,30 @@ export async function processVideoMuxDownload(
     const filename = `${safeTitle}.mp4`;
     const targetResolution = preset.resolution || '1080p';
 
-    // Step 1: Download Video Stream
+    // Step 1 & 2: Download Video & Audio Streams concurrently
     progressManager.emit({
       jobId: currentJobId,
       status: 'downloading',
-      percent: 15,
-      phase: 'Buffering Video Stream',
-      message: `Downloading ${targetResolution} video stream...`,
+      percent: 20,
+      phase: 'Buffering Video & Audio Streams',
+      message: `Downloading ${targetResolution} video & studio audio concurrently...`,
     });
 
-    const nodeVideoStream = await getResilientVideoStream(videoId, targetResolution, abortSignal);
-    const videoWriteStream = fs.createWriteStream(tempVideoPath);
+    const pipeToFile = async (streamPromise: Promise<Readable>, filePath: string) => {
+      const srcStream = await streamPromise;
+      const ws = fs.createWriteStream(filePath);
+      await new Promise<void>((resolve, reject) => {
+        srcStream.pipe(ws);
+        srcStream.on('error', reject);
+        ws.on('finish', () => resolve());
+        ws.on('error', reject);
+      });
+    };
 
-    await new Promise<void>((resolve, reject) => {
-      nodeVideoStream.pipe(videoWriteStream);
-      nodeVideoStream.on('error', reject);
-      videoWriteStream.on('finish', () => resolve());
-      videoWriteStream.on('error', reject);
-    });
-
-    // Step 2: Download Audio Stream
-    progressManager.emit({
-      jobId: currentJobId,
-      status: 'downloading',
-      percent: 50,
-      phase: 'Buffering Audio Track',
-      message: 'Downloading studio master audio track...',
-    });
-
-    const nodeAudioStream = await getResilientAudioStream(videoId, abortSignal);
-    const audioWriteStream = fs.createWriteStream(tempAudioPath);
-
-    await new Promise<void>((resolve, reject) => {
-      nodeAudioStream.pipe(audioWriteStream);
-      nodeAudioStream.on('error', reject);
-      audioWriteStream.on('finish', () => resolve());
-      audioWriteStream.on('error', reject);
-    });
+    await Promise.all([
+      pipeToFile(getResilientVideoStream(videoId, targetResolution, abortSignal), tempVideoPath),
+      pipeToFile(getResilientAudioStream(videoId, abortSignal), tempAudioPath),
+    ]);
 
     // Step 3: FFmpeg Muxing
     progressManager.emit({

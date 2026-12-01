@@ -145,26 +145,35 @@ export function resetInnertube(): void {
  * Returns a cached singleton Innertube client instance.
  * Avoids repeated session handshakes and cold starts across API requests.
  */
-export async function getInnertube(): Promise<Innertube> {
-  if (innertubeInstance) {
+export async function getInnertube(options: { withCookie?: boolean } = {}): Promise<Innertube> {
+  const cookie = options.withCookie ? getYouTubeCookie() : undefined;
+  if (!cookie && innertubeInstance) {
     return innertubeInstance;
   }
 
-  if (innertubePromise) {
+  if (!cookie && innertubePromise) {
     return innertubePromise;
+  }
+
+  const createClient = async () => {
+    const proxyFetch = getYouTubeProxyFetch();
+    return Innertube.create({
+      cache: new UniversalCache(false),
+      generate_session_locally: true,
+      lang: 'en',
+      location: 'US',
+      ...(cookie ? { cookie } : {}),
+      ...(proxyFetch ? { fetch: proxyFetch as any } : {}),
+    });
+  };
+
+  if (cookie) {
+    return createClient();
   }
 
   innertubePromise = (async () => {
     try {
-      const proxyFetch = getYouTubeProxyFetch();
-
-      const client = await Innertube.create({
-        cache: new UniversalCache(false),
-        generate_session_locally: true,
-        lang: 'en',
-        location: 'US',
-        ...(proxyFetch ? { fetch: proxyFetch as any } : {}),
-      });
+      const client = await createClient();
       innertubeInstance = client;
       return client;
     } catch (err) {
@@ -285,194 +294,224 @@ export async function fetchOEmbedMetadata(videoId: string): Promise<{
   }
 }
 
-/**
- * Fetches video metadata with multi-layer resilient fallback:
- * 1. InnerTube (TV_EMBEDDED / iOS)
- * 2. Ytdl (Tv / WebEmbedded / VisionOS)
- * 3. oEmbed guaranteed title & author fallback
- */
-export async function getVideoMetadata(videoId: string): Promise<VideoMetadata> {
-  let fallbackOembed: { title?: string; author?: string; thumbnail?: string } | null = null;
+const METADATA_CACHE_TTL_MS = 10 * 60 * 1000;
+const METADATA_CACHE_MAX = 200;
+const metadataCache = new Map<string, { data: VideoMetadata; expiresAt: number }>();
 
-  // Layer 1: try several cookie-free InnerTube clients. One client can be
-  // challenged while another still returns complete streaming metadata.
-  // If the cached session was flagged by YouTube, rotate to a fresh session once.
-  try {
-    let info: any = null;
-    let primaryErr: unknown = null;
+function getCachedMetadata(videoId: string): VideoMetadata | null {
+  const entry = metadataCache.get(videoId);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    metadataCache.delete(videoId);
+    return null;
+  }
+  return entry.data;
+}
 
-    for (let sessionAttempt = 0; sessionAttempt < 2 && !info; sessionAttempt += 1) {
-      if (sessionAttempt > 0) {
-        resetInnertube();
-      }
-      const yt = await getInnertube();
-      for (const client of ['IOS', 'ANDROID', 'MWEB', 'WEB', 'WEB_EMBEDDED'] as const) {
-        try {
-          const candidate = await yt.getInfo(videoId, { client });
-          const status = candidate?.playability_status?.status;
-          const formatsCount = candidate?.streaming_data?.adaptive_formats?.length || 0;
-          const hasTitle = Boolean(candidate?.basic_info?.title);
-          if (status === 'OK' && formatsCount > 0 && hasTitle) {
-            info = candidate;
-            break;
-          }
-          primaryErr = new Error(
-            candidate?.playability_status?.reason || `Client ${client} returned unplayable status (${status || 'unknown'})`
-          );
-        } catch (error) {
-          primaryErr = error;
-        }
-      }
+function setCachedMetadata(videoId: string, data: VideoMetadata): void {
+  if (!data.isPlayable) return;
+  if (metadataCache.size >= METADATA_CACHE_MAX) {
+    const oldestKey = metadataCache.keys().next().value;
+    if (oldestKey) metadataCache.delete(oldestKey);
+  }
+  metadataCache.set(videoId, { data, expiresAt: Date.now() + METADATA_CACHE_TTL_MS });
+}
+
+function sortResolutions(resolutionsSet: Set<string>, fallback: string[]): string[] {
+  if (resolutionsSet.size === 0) return fallback;
+  return Array.from(resolutionsSet).sort((a, b) => {
+    const rankA = resolutionRank[a] || parseInt(a) || 0;
+    const rankB = resolutionRank[b] || parseInt(b) || 0;
+    return rankB - rankA;
+  });
+}
+
+async function mapInnertubeInfo(info: any, videoId: string): Promise<VideoMetadata> {
+  const basic = info.basic_info;
+  const adaptive = info.streaming_data?.adaptive_formats || [];
+
+  const resolutionsSet = new Set<string>();
+  let maxAudioBitrate = 0;
+  for (const f of adaptive) {
+    if (f.has_video && f.quality_label) {
+      resolutionsSet.add(f.quality_label.replace(/60|50|hdr/gi, '').trim());
     }
-    if (!info) throw primaryErr || new Error('All cookie-free InnerTube clients failed.');
-
-    const basic = info.basic_info;
-    const adaptive = info.streaming_data?.adaptive_formats || [];
-
-    const videoFormats = adaptive.filter((f: any) => f.has_video && f.quality_label);
-    const resolutionsSet = new Set<string>();
-
-    for (const f of videoFormats) {
-      if (f.quality_label) {
-        resolutionsSet.add(f.quality_label.replace(/60|50|hdr/gi, '').trim());
-      }
-    }
-
-    const availableResolutions = Array.from(resolutionsSet).sort((a, b) => {
-      const rankA = resolutionRank[a] || parseInt(a) || 0;
-      const rankB = resolutionRank[b] || parseInt(b) || 0;
-      return rankB - rankA;
-    });
-
-    const audioFormats = adaptive.filter((f: any) => f.has_audio);
-    let maxAudioBitrate = 0;
-    for (const f of audioFormats) {
-      if (f.bitrate && f.bitrate > maxAudioBitrate) {
-        maxAudioBitrate = f.bitrate;
-      }
-    }
-
-    let thumbnail = '';
-    if (basic.thumbnail && basic.thumbnail.length > 0) {
-      const bestThumb = basic.thumbnail[basic.thumbnail.length - 1];
-      thumbnail = bestThumb.url;
-    }
-    if (!thumbnail) {
-      thumbnail = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-    }
-
-    let title = basic.title;
-    let author = basic.author;
-
-    // If title is missing or suspicious, augment via oEmbed
-    if (!title || title === 'Unknown Title') {
-      fallbackOembed = await fetchOEmbedMetadata(videoId);
-      if (fallbackOembed?.title) title = fallbackOembed.title;
-      if (fallbackOembed?.author && !author) author = fallbackOembed.author;
-    }
-
-    const durationSec = basic.duration || 0;
-
-    return {
-      id: videoId,
-      title: title || 'YouTube Track',
-      author: author || 'YouTube Creator',
-      channelId: basic.channel_id,
-      duration: durationSec,
-      durationFormatted: formatDuration(durationSec),
-      viewCount: basic.view_count,
-      thumbnail,
-      description: basic.short_description,
-      availableResolutions: availableResolutions.length > 0 ? availableResolutions : ['1080p', '720p', '480p', '360p'],
-      hasAudio: true,
-      maxAudioBitrate: maxAudioBitrate > 0 ? Math.round(maxAudioBitrate / 1000) : 320,
-      isPlayable: durationSec > 0,
-      metadataSource: 'innertube',
-    };
-  } catch (primaryErr) {
-    console.warn('[getVideoMetadata] Primary engine failed, switching to resilient Ytdl:', primaryErr);
-
-    // Layer 2: Resilient Ytdl. Try cookie-free with PoToken, then without PoToken
-    // (for restricted worker environments), then with optional cookie if configured.
-    let ytdlErr: unknown = null;
-    const ytdlAttempts: Array<{ withCookie: boolean; withoutCookie: boolean; skipPoToken?: boolean }> = [
-      { withCookie: false, withoutCookie: true },
-      { withCookie: false, withoutCookie: true, skipPoToken: true },
-      ...(getYouTubeCookie() ? [{ withCookie: true, withoutCookie: false }] : []),
-    ];
-    for (const attemptOpts of ytdlAttempts) {
-      try {
-      const ytdl = await createResilientYtdl(attemptOpts);
-      const info = await ytdl.getInfo(`https://www.youtube.com/watch?v=${videoId}`);
-
-      const details = info.videoDetails;
-      const resolutionsSet = new Set<string>();
-
-      for (const f of info.formats) {
-        if (f.hasVideo && f.qualityLabel) {
-          resolutionsSet.add(f.qualityLabel.replace(/60|50|hdr/gi, '').trim());
-        }
-      }
-
-      const availableResolutions = Array.from(resolutionsSet).sort((a, b) => {
-        const rankA = resolutionRank[a] || parseInt(a) || 0;
-        const rankB = resolutionRank[b] || parseInt(b) || 0;
-        return rankB - rankA;
-      });
-
-      const durationSec = Number(details.lengthSeconds || 0);
-      let thumbnail =
-        details.thumbnails?.[details.thumbnails.length - 1]?.url ||
-        `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-
-      let title = details.title;
-      let author = details.author?.name;
-
-      if (!title || title === 'Unknown Title') {
-        fallbackOembed = await fetchOEmbedMetadata(videoId);
-        if (fallbackOembed?.title) title = fallbackOembed.title;
-        if (fallbackOembed?.author && !author) author = fallbackOembed.author;
-      }
-
-      return {
-        id: videoId,
-        title: title || 'YouTube Track',
-        author: author || 'YouTube Creator',
-        channelId: details.author?.id,
-        duration: durationSec,
-        durationFormatted: formatDuration(durationSec),
-        viewCount: Number(details.viewCount || 0),
-        thumbnail,
-        description: details.description || '',
-        availableResolutions: availableResolutions.length > 0 ? availableResolutions : ['1080p', '720p', '480p'],
-        hasAudio: true,
-        maxAudioBitrate: 320,
-        isPlayable: durationSec > 0,
-        metadataSource: 'ytdl',
-      };
-      } catch (error) {
-        ytdlErr = error;
-      }
-    }
-
-    {
-      console.warn('[getVideoMetadata] Ytdl fallback failed, querying oEmbed guaranteed layer:', ytdlErr);
-
-      // Layer 3: Guaranteed oEmbed fallback
-      fallbackOembed = await fetchOEmbedMetadata(videoId);
-      return {
-        id: videoId,
-        title: fallbackOembed?.title || 'YouTube Video',
-        author: fallbackOembed?.author || 'YouTube Creator',
-        duration: 0,
-        durationFormatted: '0:00',
-        thumbnail: fallbackOembed?.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-        availableResolutions: ['1080p', '720p', '480p'],
-        hasAudio: true,
-        maxAudioBitrate: 320,
-        isPlayable: false,
-        metadataSource: 'oembed',
-      };
+    if (f.has_audio && f.bitrate && f.bitrate > maxAudioBitrate) {
+      maxAudioBitrate = f.bitrate;
     }
   }
+
+  let thumbnail = '';
+  if (basic.thumbnail && basic.thumbnail.length > 0) {
+    thumbnail = basic.thumbnail[basic.thumbnail.length - 1].url;
+  }
+  if (!thumbnail) {
+    thumbnail = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  }
+
+  let title = basic.title;
+  let author = basic.author;
+  if (!title || title === 'Unknown Title') {
+    const oembed = await fetchOEmbedMetadata(videoId);
+    if (oembed?.title) title = oembed.title;
+    if (oembed?.author && !author) author = oembed.author;
+  }
+
+  const durationSec = basic.duration || 0;
+  return {
+    id: videoId,
+    title: title || 'YouTube Track',
+    author: author || 'YouTube Creator',
+    channelId: basic.channel_id,
+    duration: durationSec,
+    durationFormatted: formatDuration(durationSec),
+    viewCount: basic.view_count,
+    thumbnail,
+    description: basic.short_description,
+    availableResolutions: sortResolutions(resolutionsSet, ['1080p', '720p', '480p', '360p']),
+    hasAudio: true,
+    maxAudioBitrate: maxAudioBitrate > 0 ? Math.round(maxAudioBitrate / 1000) : 320,
+    isPlayable: durationSec > 0,
+    metadataSource: 'innertube',
+  };
+}
+
+async function mapYtdlInfo(info: any, videoId: string): Promise<VideoMetadata> {
+  const details = info.videoDetails;
+  const resolutionsSet = new Set<string>();
+  for (const f of info.formats) {
+    if (f.hasVideo && f.qualityLabel) {
+      resolutionsSet.add(f.qualityLabel.replace(/60|50|hdr/gi, '').trim());
+    }
+  }
+
+  const durationSec = Number(details.lengthSeconds || 0);
+  const thumbnail =
+    details.thumbnails?.[details.thumbnails.length - 1]?.url ||
+    `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+  let title = details.title;
+  let author = details.author?.name;
+  if (!title || title === 'Unknown Title') {
+    const oembed = await fetchOEmbedMetadata(videoId);
+    if (oembed?.title) title = oembed.title;
+    if (oembed?.author && !author) author = oembed.author;
+  }
+
+  return {
+    id: videoId,
+    title: title || 'YouTube Track',
+    author: author || 'YouTube Creator',
+    channelId: details.author?.id,
+    duration: durationSec,
+    durationFormatted: formatDuration(durationSec),
+    viewCount: Number(details.viewCount || 0),
+    thumbnail,
+    description: details.description || '',
+    availableResolutions: sortResolutions(resolutionsSet, ['1080p', '720p', '480p']),
+    hasAudio: true,
+    maxAudioBitrate: 320,
+    isPlayable: durationSec > 0,
+    metadataSource: 'ytdl',
+  };
+}
+
+async function fetchViaInnertubeClient(
+  videoId: string,
+  client: 'IOS' | 'ANDROID' | 'MWEB' | 'WEB' | 'WEB_EMBEDDED',
+  options: { withCookie?: boolean; forceFresh?: boolean } = {}
+): Promise<VideoMetadata> {
+  if (options.forceFresh) resetInnertube();
+  const yt = await getInnertube({ withCookie: options.withCookie });
+  const candidate: any = await yt.getInfo(videoId, { client });
+  const status = candidate?.playability_status?.status;
+  const formatsCount = candidate?.streaming_data?.adaptive_formats?.length || 0;
+  const hasTitle = Boolean(candidate?.basic_info?.title);
+  if (status !== 'OK' || formatsCount === 0 || !hasTitle) {
+    throw new Error(
+      candidate?.playability_status?.reason || `Client ${client} returned unplayable status (${status || 'unknown'})`
+    );
+  }
+  return mapInnertubeInfo(candidate, videoId);
+}
+
+async function fetchViaYtdl(
+  videoId: string,
+  options: { withCookie?: boolean; withoutCookie?: boolean; skipPoToken?: boolean }
+): Promise<VideoMetadata> {
+  const ytdl = await createResilientYtdl(options);
+  const info = await ytdl.getInfo(`https://www.youtube.com/watch?v=${videoId}`);
+  return mapYtdlInfo(info, videoId);
+}
+
+/**
+ * Fetches video metadata using a parallelized cookie-first + multi-engine race:
+ * - Cached hit: 0 ms
+ * - Cookie configured: races authenticated Ytdl + InnerTube concurrently (fast, no PoToken wait)
+ * - Cookie-free fast path: races InnerTube IOS + ANDROID + Ytdl (skipPoToken) concurrently
+ * - Deep fallback: remaining InnerTube clients, fresh session, BotGuard PoToken, then oEmbed
+ */
+export async function getVideoMetadata(videoId: string): Promise<VideoMetadata> {
+  const cached = getCachedMetadata(videoId);
+  if (cached) return cached;
+
+  const hasCookie = Boolean(getYouTubeCookie());
+
+  // Fast Path A: Authenticated race when YOUTUBE_COOKIE is configured
+  if (hasCookie) {
+    try {
+      const winner = await Promise.any([
+        fetchViaYtdl(videoId, { withCookie: true, skipPoToken: true }),
+        fetchViaInnertubeClient(videoId, 'WEB', { withCookie: true }),
+        fetchViaInnertubeClient(videoId, 'IOS', { withCookie: true }),
+      ]);
+      setCachedMetadata(videoId, winner);
+      return winner;
+    } catch {
+      // Cookie may be stale or challenged; continue to cookie-free fast race
+    }
+  }
+
+  // Fast Path B: Cookie-free parallel race (zero BotGuard worker delay)
+  try {
+    const winner = await Promise.any([
+      fetchViaInnertubeClient(videoId, 'IOS'),
+      fetchViaInnertubeClient(videoId, 'ANDROID'),
+      fetchViaYtdl(videoId, { withoutCookie: true, skipPoToken: true }),
+    ]);
+    setCachedMetadata(videoId, winner);
+    return winner;
+  } catch {
+    // Continue to deep fallback layers
+  }
+
+  // Deep Fallback: remaining InnerTube clients with fresh session + BotGuard PoToken Ytdl
+  try {
+    const winner = await Promise.any([
+      fetchViaInnertubeClient(videoId, 'MWEB', { forceFresh: true }),
+      fetchViaInnertubeClient(videoId, 'WEB'),
+      fetchViaInnertubeClient(videoId, 'WEB_EMBEDDED'),
+      fetchViaYtdl(videoId, { withoutCookie: true }),
+    ]);
+    setCachedMetadata(videoId, winner);
+    return winner;
+  } catch (deepErr) {
+    console.warn('[getVideoMetadata] All extraction engines failed, falling back to oEmbed:', deepErr);
+  }
+
+  // Layer 3: Guaranteed oEmbed fallback
+  const fallbackOembed = await fetchOEmbedMetadata(videoId);
+  return {
+    id: videoId,
+    title: fallbackOembed?.title || 'YouTube Video',
+    author: fallbackOembed?.author || 'YouTube Creator',
+    duration: 0,
+    durationFormatted: '0:00',
+    thumbnail: fallbackOembed?.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+    availableResolutions: ['1080p', '720p', '480p'],
+    hasAudio: true,
+    maxAudioBitrate: 320,
+    isPlayable: false,
+    metadataSource: 'oembed',
+  };
 }
