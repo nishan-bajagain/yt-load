@@ -8,14 +8,31 @@ import ffmpegStatic from 'ffmpeg-static';
 import { createResilientYtdl, getInnertube, getVideoMetadata, getYouTubeCookie, getYouTubeProxyFetch, resetInnertube } from './innertube';
 import { Preset } from './presets';
 import { progressManager } from './progress';
-import { sanitizeFilename } from './security';
+import { sanitizeFilename, isSafeThumbnailUrl } from './security';
 
-// Configure FFmpeg binary path
-const ffmpegBinary =
-  typeof ffmpegStatic === 'string'
-    ? ffmpegStatic
-    : (ffmpegStatic as any)?.default || ffmpegStatic;
+// Configure FFmpeg binary path with cwd fallback for serverless bundles (Vercel)
+function resolveFfmpegPath(): string | null {
+  const candidate =
+    typeof ffmpegStatic === 'string'
+      ? ffmpegStatic
+      : (ffmpegStatic as any)?.default || ffmpegStatic;
 
+  if (typeof candidate === 'string' && fs.existsSync(candidate)) {
+    return candidate;
+  }
+  const cwdFallback = path.join(
+    process.cwd(),
+    'node_modules',
+    'ffmpeg-static',
+    process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
+  );
+  if (fs.existsSync(cwdFallback)) {
+    return cwdFallback;
+  }
+  return typeof candidate === 'string' ? candidate : null;
+}
+
+const ffmpegBinary = resolveFfmpegPath();
 if (ffmpegBinary) {
   ffmpeg.setFfmpegPath(ffmpegBinary);
 }
@@ -33,13 +50,27 @@ export interface DownloadResult {
 /**
  * Downloads thumbnail from URL and writes to a temp file for FFmpeg ID3 artwork embedding.
  */
-async function downloadThumbnailToTemp(url: string, id: string): Promise<string | null> {
-  if (!url) return null;
+async function downloadThumbnailToTemp(url: string, id: string, videoId?: string): Promise<string | null> {
+  if (!url || !isSafeThumbnailUrl(url)) return null;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    let res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) return null;
+
+    let contentType = (res.headers.get('content-type') || '').toLowerCase();
+    // YouTube mobile/ANDROID clients return WebP URLs (?sqp=...) even with .jpg extension.
+    // Fallback to clean hqdefault.jpg (real JPEG) if WebP is returned.
+    if (contentType.includes('webp') && videoId) {
+      const cleanJpg = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+      const jpgRes = await fetch(cleanJpg, { signal: AbortSignal.timeout(10_000) });
+      if (jpgRes.ok) {
+        res = jpgRes;
+        contentType = (res.headers.get('content-type') || '').toLowerCase();
+      }
+    }
+
+    const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
     const arrayBuffer = await res.arrayBuffer();
-    const tempPath = path.join(os.tmpdir(), `yt-load-cover-${id}.jpg`);
+    const tempPath = path.join(os.tmpdir(), `yt-load-cover-${id}.${ext}`);
     await fs.promises.writeFile(tempPath, Buffer.from(arrayBuffer));
     return tempPath;
   } catch (err) {
@@ -282,10 +313,13 @@ function estimateAudioBytes(preset: Preset, durationSeconds: number): number | u
 }
 
 /**
- * Robust video stream resolver with cookie-first fast path & multi-engine fallback.
+ * Robust video stream resolver with cookie-first fast path & resolution-capped fallback.
+ * Never silently upgrades a 480p/720p request to 4K (prevents serverless /tmp & timeout failures).
  */
 async function getResilientVideoStream(videoId: string, targetResolution: string, abortSignal?: AbortSignal): Promise<Readable> {
   const downloadOptions = { signal: abortSignal };
+  const targetHeight = parseInt(targetResolution.replace(/[^0-9]/g, ''), 10) || 1080;
+
   const ytdlAttempts: Array<{ withCookie?: boolean; skipPoToken?: boolean }> = [
     ...(getYouTubeCookie() ? [{ withCookie: true, skipPoToken: true }] : []),
     { skipPoToken: true },
@@ -307,9 +341,14 @@ async function getResilientVideoStream(videoId: string, targetResolution: string
         );
       } catch (targetError) {
         lastError = targetError;
+        // Fallback to any video stream at or below the requested resolution (never jump up to 4K)
         return await openReadyStream(
           () => ytdl.download(`https://www.youtube.com/watch?v=${videoId}`, {
-            quality: 'highestvideo',
+            filter: (f) => {
+              if (!f.hasVideo) return false;
+              const h = Number(f.height || parseInt((f.qualityLabel || '').replace(/[^0-9]/g, ''), 10) || 0);
+              return h > 0 && h <= targetHeight;
+            },
             ...downloadOptions,
           }),
           abortSignal
@@ -373,7 +412,7 @@ export async function processAudioDownload(
   try {
     const [streamResult, thumbResult] = await Promise.all([
       getResilientAudioStream(videoId, abortSignal),
-      needsCover ? downloadThumbnailToTemp(thumbUrl!, sessionId) : Promise.resolve(null),
+      needsCover ? downloadThumbnailToTemp(thumbUrl!, sessionId, videoId) : Promise.resolve(null),
     ]);
     nodeInStream = streamResult;
     coverPath = thumbResult;
@@ -444,7 +483,7 @@ export async function processAudioDownload(
       .outputOptions('-b:a', '320k')
       .outputOptions('-map', '0:a')
       .outputOptions('-map', '1:v')
-      .outputOptions('-c:v', 'copy')
+      .outputOptions('-c:v', 'mjpeg')
       .outputOptions('-id3v2_version', '3')
       .outputOptions('-metadata', `title=${title}`)
       .outputOptions('-metadata', `artist=${author}`)
@@ -608,10 +647,29 @@ export async function processVideoMuxDownload(
       const srcStream = await streamPromise;
       const ws = fs.createWriteStream(filePath);
       await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          srcStream.destroy();
+          ws.destroy();
+          reject(new Error('Download cancelled by the client.'));
+        };
+        if (abortSignal?.aborted) return onAbort();
+        abortSignal?.addEventListener('abort', onAbort, { once: true });
+
         srcStream.pipe(ws);
-        srcStream.on('error', reject);
-        ws.on('finish', () => resolve());
-        ws.on('error', reject);
+        srcStream.on('error', (err) => {
+          abortSignal?.removeEventListener('abort', onAbort);
+          ws.destroy();
+          reject(err);
+        });
+        ws.on('finish', () => {
+          abortSignal?.removeEventListener('abort', onAbort);
+          resolve();
+        });
+        ws.on('error', (err) => {
+          abortSignal?.removeEventListener('abort', onAbort);
+          srcStream.destroy();
+          reject(err);
+        });
       });
     };
 
@@ -626,7 +684,7 @@ export async function processVideoMuxDownload(
       status: 'muxing',
       percent: 75,
       phase: 'Hardware-Assisted MP4 Muxing',
-      message: 'Packaging MP4 container (-c:v copy -c:a aac -b:a 320k)...',
+      message: 'Packaging MP4 container (-c:v copy -c:a aac -b:a 192k)...',
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -635,7 +693,7 @@ export async function processVideoMuxDownload(
         .input(tempAudioPath)
         .outputOptions('-c:v', 'copy')
         .outputOptions('-c:a', 'aac')
-        .outputOptions('-b:a', '320k')
+        .outputOptions('-b:a', '192k')
         .outputOptions('-movflags', '+faststart')
         .output(tempOutputPath);
 

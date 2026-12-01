@@ -270,28 +270,28 @@ export default function Home() {
 
       let response: Response | null = null;
       let lastFetchError: unknown = null;
-      const retryableStatuses = new Set([500, 502, 503, 504, 524]);
+      const retryableStatuses = new Set([502, 503]);
 
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
           response = await fetch(downloadEndpoint, {
             signal: abortController.signal,
             cache: 'no-store',
           });
-          if (response.ok || !retryableStatuses.has(response.status) || attempt === 2) break;
+          if (response.ok || !retryableStatuses.has(response.status) || attempt === 1) break;
           await response.body?.cancel();
         } catch (error) {
           lastFetchError = error;
-          if (attempt === 2 || (error as Error)?.name === 'AbortError') throw error;
+          if (attempt === 1 || (error as Error)?.name === 'AbortError') throw error;
         }
 
-        const waitMs = 500 * (attempt + 1);
+        const waitMs = 600;
         setDownloadProgress((current) => ({
           jobId,
           status: 'initializing',
           percent: current?.percent || 5,
           phase: 'Retrying Media Connection',
-          message: `YouTube returned a temporary error. Retrying automatically (${attempt + 2}/3)...`,
+          message: 'YouTube returned a temporary error. Retrying automatically (2/2)...',
         }));
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }

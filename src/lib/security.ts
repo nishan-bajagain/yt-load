@@ -85,3 +85,43 @@ export function sanitizeFilename(input: string, fallback = 'download'): string {
 
   return clean;
 }
+
+/**
+ * Extracts client IP safely from reverse-proxy / Vercel headers.
+ */
+export function getClientIp(headers: Headers): string {
+  const realIp = headers.get('x-real-ip')?.trim();
+  if (realIp) return realIp;
+  const vercelIp = headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim();
+  if (vercelIp) return vercelIp;
+  const forwarded = headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  return forwarded || '127.0.0.1';
+}
+
+/**
+ * Validates jobId format to prevent unbounded memory/map pollution.
+ */
+export function sanitizeJobId(jobId: string | null | undefined): string | undefined {
+  if (!jobId || typeof jobId !== 'string') return undefined;
+  const trimmed = jobId.trim();
+  return /^[a-zA-Z0-9_-]{4,80}$/.test(trimmed) ? trimmed : undefined;
+}
+
+/**
+ * Validates thumbnail URLs to allow only HTTPS YouTube / Google image hosts (SSRF defense).
+ */
+export function isSafeThumbnailUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'i.ytimg.com' ||
+      host.endsWith('.ytimg.com') ||
+      host.endsWith('.ggpht.com') ||
+      host.endsWith('.googleusercontent.com')
+    );
+  } catch {
+    return false;
+  }
+}

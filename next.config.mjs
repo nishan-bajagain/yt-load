@@ -11,10 +11,16 @@ const nextConfig = {
     'undici',
   ],
 
-  // Vercel: allow long-running download+mux operations (seconds).
-  // Hobby plan: max 60s. Pro plan: max 300s. Set conservatively here.
-  // Override per-route with `export const maxDuration = 300` in the route file.
-  experimental: {},
+  // Ensure Vercel's Output File Tracer bundles the native ffmpeg binary and ytdl-core worker files.
+  outputFileTracingIncludes: {
+    '/api/download': [
+      './node_modules/ffmpeg-static/**/*',
+      './node_modules/@distube/ytdl-core/dist/**/*',
+    ],
+    '/api/info': [
+      './node_modules/@distube/ytdl-core/dist/**/*',
+    ],
+  },
 
   images: {
     remotePatterns: [
@@ -23,6 +29,20 @@ const nextConfig = {
       { protocol: 'https', hostname: 'lh3.googleusercontent.com' },
       { protocol: 'https', hostname: '*.googleusercontent.com' },
     ],
+  },
+
+  async headers() {
+    return [
+      {
+        source: '/(.*)',
+        headers: [
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
+        ],
+      },
+    ];
   },
 };
 

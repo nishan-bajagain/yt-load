@@ -3,7 +3,7 @@ import { Readable } from 'stream';
 import { extractVideoId } from '@/lib/innertube';
 import { getPresetById } from '@/lib/presets';
 import { processAudioDownload, processVideoMuxDownload } from '@/lib/downloader';
-import { checkRateLimit } from '@/lib/security';
+import { checkRateLimit, getClientIp, sanitizeJobId } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -13,7 +13,7 @@ export const maxDuration = 300;
 export async function GET(req: NextRequest) {
   const requestId = req.headers.get('x-request-id') || crypto.randomUUID();
   try {
-    const ip = req.headers.get('x-forwarded-for')?.split(',')[0].trim() || '127.0.0.1';
+    const ip = getClientIp(req.headers);
     const rate = checkRateLimit(ip);
     if (!rate.allowed) {
       return new NextResponse(
@@ -25,7 +25,7 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const url = searchParams.get('url');
     const presetId = searchParams.get('preset') || 'mp3-320';
-    const jobId = searchParams.get('jobId') || undefined;
+    const jobId = sanitizeJobId(searchParams.get('jobId'));
 
     if (!url) {
       return new NextResponse('Missing required query parameter "url"', { status: 400 });

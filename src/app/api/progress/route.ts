@@ -1,15 +1,16 @@
 import { NextRequest } from 'next/server';
 import { progressManager, ProgressEventData } from '@/lib/progress';
+import { sanitizeJobId } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
-  const jobId = searchParams.get('jobId');
+  const jobId = sanitizeJobId(searchParams.get('jobId'));
 
   if (!jobId) {
-    return new Response('Missing required "jobId" parameter', { status: 400 });
+    return new Response('Missing or invalid "jobId" parameter', { status: 400 });
   }
 
   const encoder = new TextEncoder();

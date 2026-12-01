@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { extractVideoId, getVideoMetadata } from '@/lib/innertube';
 import { AUDIO_PRESETS, VIDEO_PRESETS, estimateFileSize } from '@/lib/presets';
-import { checkRateLimit } from '@/lib/security';
+import { checkRateLimit, getClientIp } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -11,7 +11,7 @@ export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for')?.split(',')[0].trim() || '127.0.0.1';
+    const ip = getClientIp(req.headers);
     const rate = checkRateLimit(ip);
     if (!rate.allowed) {
       return NextResponse.json(
